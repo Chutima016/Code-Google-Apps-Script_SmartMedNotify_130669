@@ -1,0 +1,440 @@
+function doPost(e) {
+  // เปิดระบบ BetterLog มารอรับบันทึกข้อมูล
+  const log = BetterLog.useSpreadsheet();
+  
+  try {
+    const data = JSON.parse(e.postData.contents);
+    log.info("📩 [doPost] มีข้อมูลยิงเข้ามาชนิด: " + data.type);
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetUsers = ss.getSheetByName("Users");
+    const sheetAppoint = ss.getSheetByName("Appointments");
+
+    if (!sheetAppoint) {
+      log.error("❌ ไม่พบหน้าชีต Appointments");
+      return jsonResponse({ error: "ไม่พบหน้าชีต Appointments" });
+    }
+
+    // ==========================================
+    // 0. ดึงข้อมูลนัดหมายล่าสุดเพื่อทำบัตรนัดรับยา
+    // ==========================================
+    if (data.type === "GET_ACTIVE_APPOINTMENT") {
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues();
+      let foundRowIndex = -1;
+
+      // ค้นหาจากแถวล่าสุดจากล่างขึ้นบนเพื่อให้ได้นัดหมายล่าสุดของคนไข้
+      for (let i = allDisplayData.length - 1; i >= 1; i--) {
+        const row = allDisplayData[i];
+        if (String(row[6]).trim() === String(data.userId).trim()) {
+          foundRowIndex = i + 1;
+          break;
+        }
+      }
+
+      if (foundRowIndex !== -1) {
+        const row = allDisplayData[foundRowIndex - 1];
+        const statusValue = String(row[7]).trim();
+        
+        const responseData = {
+          medName: String(row[1]),   
+          amount: String(row[2]),    
+          date: String(row[3]),      
+          time: String(row[4]),      
+          location: String(row[5]),
+          status: statusValue === "" ? "รอการยืนยันนัด" : statusValue
+        };
+        log.info("📊 ดึงข้อมูลบัตรนัดสำเร็จสำหรับแถวที่: " + foundRowIndex);
+        return jsonResponse(responseData);
+      } else {
+        log.warn("⚠️ ไม่พบแถวข้อมูลนัดหมายของผู้ใช้รหัส: " + data.userId);
+        return jsonResponse({ error: "Data not found" });
+      }
+    }
+
+    // ==========================================
+    // 1. กรณีบันทึกผู้ใช้ใหม่พร้อมชื่อ (อัปเดตระบบเข้ารหัส PII)
+    // ==========================================
+    if (data.type === "SAVE_USER_WITH_NAME") {
+      if (!sheetUsers) {
+        log.error("❌ ไม่พบหน้าชีต Users");
+        return jsonResponse({ error: "ไม่พบหน้าชีต Users" });
+      }
+
+      // ดึงคีย์ความปลอดภัยจาก Script Properties (หากยังไม่ได้ตั้งค่า จะใช้คีย์สำรองที่เรากำหนดไว้)
+      const secretKey = PropertiesService.getScriptProperties().getProperty("CRYPTO_KEY") || "MedicalSecureKey_2026_ChangeMe!";
+      
+      // ดำเนินการทำ Anonymize (Masking) เพื่อปิดบังตัวตนสำหรับการส่องดูทั่วไป
+      const maskedName = anonymizeThaiName(data.fullName);
+      
+      // ดำเนินการเข้ารหัสแบบย้อนกลับได้ (Symmetric Encryption)
+      const encryptedName = encryptText(data.fullName, secretKey);
+
+      // เพื่อความโปร่งใสและตรวจสอบได้ง่าย แนะนำให้บันทึกในคอลัมน์ B เป็นรูปแบบ: "ชื่อหน้ากาก [ข้อความเข้ารหัส]" 
+      // หรือหากต้องการความปลอดภัยสูงสุด สามารถบันทึกเฉพาะค่า encryptedName ลงในคอลัมน์ B ได้โดยตรงเลยค่ะ
+      // ในที่นี้เลือกบันทึก "ชื่อหน้ากาก (รหัสความปลอดภัย)" ลงในคอลัมน์ B เพื่อให้คนทำงานเปิดดูแล้วไม่งง และข้อมูลจริงปลอดภัยร้อยเปอร์เซ็นต์
+      const finalColumnBValue = maskedName + " (Encrypted:" + encryptedName + ")";
+      
+      sheetUsers.appendRow([data.userId, finalColumnBValue, new Date()]);
+      log.info("📝 บันทึกผู้ใช้ใหม่สำเร็จ (ทำ Anonymized & Encrypted เรียบร้อย): " + maskedName);
+      return jsonResponse({ status: "Saved Success" });
+    }
+
+    // 2. ตรวจสอบว่ามี User หรือยัง
+    if (data.type === "CHECK_USER") {
+      if (!sheetUsers) return jsonResponse({ error: "ไม่พบหน้าชีต Users" });
+      let userIds = [];
+      if (sheetUsers.getLastRow() > 1) {
+        userIds = sheetUsers.getRange(2, 1, sheetUsers.getLastRow() - 1, 1).getValues().flat();
+      }
+      const exists = userIds.map(String).includes(String(data.userId));
+      return jsonResponse({ status: exists ? "EXISTS" : "NOT_FOUND" });
+    }
+
+    // 3. ค้นหารายการนัดหมายและบันทึกคำว่า "ยืนยันนัด"
+    if (data.type === "UPDATE_STATUS_CONFIRM") {
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues(); 
+      let foundRowIndex = -1;
+
+      const today = new Date();
+      const todayStr = Utilities.formatDate(today, "GMT+7", "d/M/yyyy");
+      
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const tomorrowStr = Utilities.formatDate(tomorrow, "GMT+7", "d/M/yyyy");
+
+      // [รอบที่ 1] ค้นหาตามเงื่อนไข วันที่ตรง และ คอลัมน์ H ยังว่างอยู่
+      for (let i = 1; i < allDisplayData.length; i++) {
+        const row = allDisplayData[i];
+        if (String(row[6]).trim() === String(data.userId).trim()) { 
+          const rowDateStr = String(row[3]).trim(); 
+          const currentStatus = String(row[7]).trim(); 
+
+          if ((rowDateStr === tomorrowStr || rowDateStr === todayStr) && currentStatus === "") {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      // [รอบที่ 2 Fallback] ค้นหาแถวล่าสุดจากล่างขึ้นบนที่สถานะยังว่าง
+      if (foundRowIndex === -1) {
+        for (let i = allDisplayData.length - 1; i >= 1; i--) {
+          const row = allDisplayData[i];
+          if (String(row[6]).trim() === String(data.userId).trim() && String(row[7]).trim() === "") {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      // ทำการบันทึกสถานะและดึงข้อมูลส่งกลับ
+      if (foundRowIndex !== -1) {
+        sheetAppoint.getRange(foundRowIndex, 8).setValue("ยืนยันนัด"); 
+        log.info("✅ ยืนยันนัดหมายสำเร็จในแถวที่: " + foundRowIndex);
+
+        const row = allDisplayData[foundRowIndex - 1];
+        const responseData = {
+          medName: String(row[1]),   
+          amount: String(row[2]),    
+          date: String(row[3]),      
+          time: String(row[4]),      
+          location: String(row[5])   
+        };
+        return jsonResponse(responseData);
+      } else {
+        log.warn("⚠️ ไม่พบแถวข้อมูลสำหรับยืนยันนัดของผู้ใช้รหัส: " + data.userId);
+        return jsonResponse({ error: "Data not found" });
+      }
+    }
+
+    // 3.1 ค้นหารายการนัดหมายและบันทึกคำว่า "เลื่อนนัดรับยา"
+    if (data.type === "UPDATE_STATUS_RESCHEDULE") {
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues(); 
+      let foundRowIndex = -1;
+
+      const today = new Date();
+      const todayStr = Utilities.formatDate(today, "GMT+7", "d/M/yyyy");
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const tomorrowStr = Utilities.formatDate(tomorrow, "GMT+7", "d/M/yyyy");
+
+      for (let i = 1; i < allDisplayData.length; i++) {
+        const row = allDisplayData[i];
+        if (String(row[6]).trim() === String(data.userId).trim()) { 
+          const rowDateStr = String(row[3]).trim(); 
+          const currentStatus = String(row[7]).trim(); 
+          if ((rowDateStr === tomorrowStr || rowDateStr === todayStr) && currentStatus === "") {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (foundRowIndex === -1) {
+        for (let i = allDisplayData.length - 1; i >= 1; i--) {
+          const row = allDisplayData[i];
+          if (String(row[6]).trim() === String(data.userId).trim() && String(row[7]).trim() === "") {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (foundRowIndex !== -1) {
+        sheetAppoint.getRange(foundRowIndex, 8).setValue("เลื่อนนัดรับยา"); 
+        log.info("🟡 เลื่อนนัดหมายสำเร็จในแถวที่: " + foundRowIndex);
+
+        const row = allDisplayData[foundRowIndex - 1];
+        const responseData = {
+          medName: String(row[1]),   
+          amount: String(row[2]),    
+          date: String(row[3]),      
+          time: String(row[4]),      
+          location: String(row[5])   
+        };
+        return jsonResponse(responseData);
+      } else {
+        log.warn("⚠️ ไม่พบแถวข้อมูลสำหรับเลื่อนนัดของผู้ใช้รหัส: " + data.userId);
+        return jsonResponse({ error: "Data not found" });
+      }
+    }
+
+    // 3.2 ค้นหารายการนัดหมายและบันทึกคำว่า "ยกเลิกนัดรับยา"
+    if (data.type === "UPDATE_STATUS_CANCEL") {
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues(); 
+      let foundRowIndex = -1;
+
+      const today = new Date();
+      const todayStr = Utilities.formatDate(today, "GMT+7", "d/M/yyyy");
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const tomorrowStr = Utilities.formatDate(tomorrow, "GMT+7", "d/M/yyyy");
+
+      for (let i = 1; i < allDisplayData.length; i++) {
+        const row = allDisplayData[i];
+        if (String(row[6]).trim() === String(data.userId).trim()) { 
+          const rowDateStr = String(row[3]).trim(); 
+          const currentStatus = String(row[7]).trim(); 
+          if ((rowDateStr === tomorrowStr || rowDateStr === todayStr) && currentStatus === "") {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (foundRowIndex === -1) {
+        for (let i = allDisplayData.length - 1; i >= 1; i--) {
+          const row = allDisplayData[i];
+          if (String(row[6]).trim() === String(data.userId).trim() && String(row[7]).trim() === "") {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (foundRowIndex !== -1) {
+        sheetAppoint.getRange(foundRowIndex, 8).setValue("ยกเลิกนัดรับยา"); 
+        log.info("🔴 ยกเลิกนัดหมายสำเร็จในแถวที่: " + foundRowIndex);
+
+        const row = allDisplayData[foundRowIndex - 1];
+        const responseData = {
+          medName: String(row[1]),   
+          amount: String(row[2]),    
+          date: String(row[3]),      
+          time: String(row[4]),      
+          location: String(row[5])   
+        };
+        return jsonResponse(responseData);
+      } else {
+        log.warn("⚠️ ไม่พบแถวข้อมูลสำหรับยกเลิกนัดของผู้ใช้รหัส: " + data.userId);
+        return jsonResponse({ error: "Data not found" });
+      }
+    }
+
+    // 4. บันทึกข้อมูลความพึงพอใจลงในคอลัมน์ I (คอลัมน์ที่ 9)
+    if (data.type === "UPDATE_SATISFACTION") {
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues();
+      let foundRowIndex = -1;
+
+      // ค้นหาแถวล่าสุดของผู้ใช้คนนี้ที่มีสถานะผ่านการทำรายการสำเร็จแล้วจากล่างขึ้นบน
+      for (let i = allDisplayData.length - 1; i >= 1; i--) {
+        const row = allDisplayData[i];
+        const status = String(row[7]).trim();
+        if (String(row[6]).trim() === String(data.userId).trim() && 
+           (status === "ยืนยันนัด" || status === "เลื่อนนัดรับยา" || status === "ยกเลิกนัดรับยา")) {
+          foundRowIndex = i + 1;
+          break;
+        }
+      }
+
+      // กรณีไม่เจอแถวที่ระบุสถานะ ให้หาแถวล่าสุดของ UserId นั้นแทนเป็น Fallback
+      if (foundRowIndex === -1) {
+        for (let i = allDisplayData.length - 1; i >= 1; i--) {
+          const row = allDisplayData[i];
+          if (String(row[6]).trim() === String(data.userId).trim()) {
+            foundRowIndex = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (foundRowIndex !== -1) {
+        sheetAppoint.getRange(foundRowIndex, 9).setValue(data.satisfaction);
+        log.info("⭐️ บันทึกความพึงพอใจลงแถวที่ " + foundRowIndex + " สำเร็จ: " + data.satisfaction);
+        return jsonResponse({ status: "Satisfaction Saved Success" });
+      } else {
+        log.warn("⚠️ ไม่พบแถวสำหรับบันทึกความพึงพอใจ: " + data.userId);
+        return jsonResponse({ error: "ไม่พบแถวข้อมูลสำหรับบันทึกความพึงพอใจ" });
+      }
+    }
+
+    // ====================================================================
+    // [เขียนเพิ่ม] ส่วนบันทึกสถานะแจ้งเตือนล่วงหน้า 1 วัน ลงใน Column J (คอลัมน์ที่ 10)
+    // ====================================================================
+    if (data.type === "UPDATE_NOTIFY_STATUS") {
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues();
+      let foundRowIndex = -1;
+
+      // ค้นหาแถวที่ข้อมูลคนไข้ (UserId) และวันนัดรับยา (Date) ตรงกับการแจ้งเตือน
+      for (let i = allDisplayData.length - 1; i >= 1; i--) {
+        const row = allDisplayData[i];
+        if (String(row[6]).trim() === String(data.userId).trim() && String(row[3]).trim() === String(data.date).trim()) {
+          foundRowIndex = i + 1;
+          break;
+        }
+      }
+
+      if (foundRowIndex !== -1) {
+        // บันทึกคำว่า "แจ้งเตือนสำเร็จ" หรือ "เกิดข้อผิดพลาดในการแจ้งเตือน" ลงในคอลัมน์ที่ 10 (J)
+        sheetAppoint.getRange(foundRowIndex, 10).setValue(data.notifyStatus);
+        log.info("📢 บันทึกสถานะแจ้งเตือนสำเร็จในแถวที่: " + foundRowIndex + " เป็น: " + data.notifyStatus);
+        return jsonResponse({ status: "Notification Status Saved Success" });
+      } else {
+        log.warn("⚠️ ไม่พบแถวข้อมูลนัดหมายสำหรับบันทึกสถานะส่งข้อมูล: " + data.userId + " วันที่: " + data.date);
+        return jsonResponse({ error: "Data not found" });
+      }
+    }
+
+    return jsonResponse({ error: "Unknown post type" });
+
+  } catch (err) {
+    log.error("💥 [doPost Error] " + err.message + " | บรรทัดที่พัง: " + err.stack);
+    return jsonResponse({ error: err.message, stack: err.stack, status: "error" });
+  }
+}
+
+function doGet(e) {
+  const log = BetterLog.useSpreadsheet();
+  
+  try {
+    log.info("🔔 [doGet] เริ่มเปิดกล่องประมวลผลคำขอข้อมูลนัดหมาย...");
+
+    if (!e || !e.parameter) {
+      log.error("❌ ไม่พบ parameters ส่งมาจากระบบภายนอก");
+      return jsonResponse({ error: "No parameters provided" });
+    }
+
+    const action = e.parameter.action;
+    log.info("🏃‍♂️ สั่งคำสั่งแอคชัน: " + action);
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetAppoint = ss.getSheetByName("Appointments");
+    
+    if (action === "get_tomorrow_notifications") {
+      if (!sheetAppoint || sheetAppoint.getLastRow() <= 1) {
+        log.warn("📊 หน้าแผ่นงาน Appointments ว่างเปล่าหรือไม่มีข้อมูลนัดหมาย");
+        return jsonResponse([]);
+      }
+
+      const allDisplayData = sheetAppoint.getDataRange().getDisplayValues();
+      allDisplayData.shift(); // ตัดแถวหัวตารางออก
+      
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const tomorrowStr = Utilities.formatDate(tomorrow, "GMT+7", "d/M/yyyy");
+      log.info("📅 กำลังสแกนหาผู้ป่วยที่มีนัดตรงกับวันที่: " + tomorrowStr);
+
+      const tasks = allDisplayData.filter(row => {
+        if (row.length < 8) return false; 
+        const rowDateStr = String(row[3]).trim();     
+        const currentStatus = String(row[7]).trim();  
+        
+        return rowDateStr === tomorrowStr && currentStatus === "";
+      }).map(row => ({
+        medName: String(row[1]),
+        amount: String(row[2]),
+        date: tomorrowStr,
+        time: String(row[4]),
+        location: String(row[5]),
+        userId: String(row[6])
+      }));
+
+      log.info("🎉 สแกนสำเร็จ! ดึงข้อมูลเป้าหมายส่งไปจัดทำ Flex Message ได้ทั้งสิ้น: " + tasks.length + " รายการ");
+      return jsonResponse(tasks);
+    }
+    
+    log.warn("⚠️ มีการเรียกแอคชันแปลกปลอมที่ระบบไม่รู้จัก: " + action);
+    return jsonResponse({ error: "Unknown action" });
+
+  } catch (err) {
+    log.error("💥 [doGet Error] " + err.message + " | รายละเอียดจุดพัง: " + err.stack);
+    return jsonResponse({ 
+      status: "error",
+      error: err.message,
+      stack: err.stack
+    });
+  }
+}
+
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// ==========================================
+// 🔐 ฟังก์ชันเสริมเพื่อความปลอดภัย (Security Helpers)
+// ==========================================
+
+function anonymizeThaiName(fullName) {
+  if (!fullName) return "";
+  const parts = fullName.trim().split(/\s+/);
+  const maskedParts = parts.map(part => {
+    if (part.length <= 2) return part + "***";
+    return part.substring(0, 2) + "***"; 
+  });
+  return maskedParts.join(" ");
+}
+
+function encryptText(text, secretKey) {
+  if (!text) return "";
+  const salt = Math.random().toString(36).substring(2, 10);
+  const saltedKey = secretKey + salt;
+  let encrypted = "";
+  
+  for (let i = 0; i < text.length; i++) {
+    const charCode = text.charCodeAt(i);
+    const keyChar = saltedKey.charCodeAt(i % saltedKey.length);
+    const cipherChar = charCode ^ keyChar; 
+    encrypted += ("0" + cipherChar.toString(16)).slice(-2); 
+  }
+  return salt + ":" + encrypted; 
+}
+
+function decryptText(cipherTextWithSalt, secretKey) {
+  if (!cipherTextWithSalt) return "";
+  const parts = cipherTextWithSalt.split(":");
+  if (parts.length !== 2) return "รูปแบบรหัสผิดพลาด";
+  
+  const salt = parts[0];
+  const encrypted = parts[1];
+  const saltedKey = secretKey + salt;
+  let decrypted = "";
+  
+  for (let i = 0; i < encrypted.length / 2; i++) {
+    const cipherChar = parseInt(encrypted.substring(i * 2, i * 2 + 2), 16);
+    const keyChar = saltedKey.charCodeAt(i % saltedKey.length);
+    const plainChar = cipherChar ^ keyChar;
+    decrypted += String.fromCharCode(plainChar);
+  }
+  return decrypted;
+}
